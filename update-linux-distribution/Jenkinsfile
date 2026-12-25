@@ -1,10 +1,18 @@
 pipeline {
     agent none
-    
+
     triggers {
         cron('H */11 * * *')
     }
-    
+
+    options {
+        // A hung dnf or an offline node would otherwise keep the build running forever
+        timeout(time: 2, unit: 'HOURS')
+        // Two updates must never run on the same node at the same time
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
     stages {
         stage('Run on All Nodes') {
             matrix {
@@ -23,83 +31,54 @@ pipeline {
                             checkout scm
                         }
                     }
-                    
+
                     stage('Update Linux Distribution') {
                         steps {
                             script {
                                 echo "Node Execution: ${env.NODE_NAME}"
-                                
-                                // Capture command output to send to Telegram
-                                def updateOutput = ""
-                                try {
-                                    updateOutput = sh(script: 'dnf update -y', returnStdout: true).trim()
-                                } catch (Exception e) {
-                                    updateOutput = "Error running update: ${e.message}"
+
+                                sendToTelegram("🔄 *System update on node ${escapeMarkdown(NODE)}*\\. Update in progress\\. See logs for details\\.")
+
+                                // Keep the output for Telegram and the exit status for the build result
+                                def status = sh(script: 'dnf update -y > update_output.txt 2>&1', returnStatus: true)
+                                def updateOutput = readFile('update_output.txt').trim()
+                                echo updateOutput
+
+                                // Send the update output as a separate message
+                                // Truncate if too large and escape special characters
+                                if (updateOutput.length() > 0) {
+                                    def truncated = updateOutput.length() > 3800 ? updateOutput.take(3800) + "..." : updateOutput
+
+                                    sendToTelegram("📋 *Update details for ${escapeMarkdown(NODE)}*\\. " + escapeMarkdown(truncated))
                                 }
-                                
-                                // Save output to a temporary file to avoid issues with special characters
-                                writeFile file: 'update_output.txt', text: updateOutput
-                                
-                                // Prepare a simplified message with proper escaping for Telegram
-                                def escapedMessage = "🔄 *System update on node ${NODE}*\\. Update in progress\\. See logs for details\\."
-                                
-                                // Send notification to Telegram using secure credentials
-                                withCredentials([
-                                    string(credentialsId: 'telegram-bot-access-token', variable: 'TELEGRAM_BOT_TOKEN'),
-                                    string(credentialsId: 'telegram-bot-access-chatid', variable: 'TELEGRAM_CHAT_ID')
-                                ]) {
-                                    // Send the notification message
-                                    sendToTelegram(escapedMessage)
-                                    
-                                    // Wait a moment to ensure messages are sent in order
-                                    sleep 1
-                                    
-                                    // Send the update output as a separate message
-                                    // Truncate if too large and escape special characters
-                                    if (updateOutput.length() > 0) {
-                                        def truncated = updateOutput.length() > 3800 ? updateOutput.take(3800) + "..." : updateOutput
-                                        // Escape markdown special characters
-                                        truncated = truncated.replaceAll('([_*\\[\\]()~`>#+-=|{}.!])', '\\\\$1')
-                                        
-                                        // Send the update details
-                                        sendToTelegram("📋 *Update details for ${NODE}*\\. " + truncated)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    
-                    stage('Cleanup After') {
-                        steps {
-                            cleanWs()
-                            
-                            // Completion notification using secure credentials
-                            script {
-                                withCredentials([
-                                    string(credentialsId: 'telegram-bot-access-token', variable: 'TELEGRAM_BOT_TOKEN'),
-                                    string(credentialsId: 'telegram-bot-access-chatid', variable: 'TELEGRAM_CHAT_ID')
-                                ]) {
-                                    sendToTelegram("✅ System update on node \\${NODE}\\ has completed successfully\\.")
+
+                                if (status != 0) {
+                                    error("dnf update failed on node ${NODE} with exit code ${status}")
                                 }
                             }
                         }
                     }
                 }
                 post {
+                    success {
+                        sendToTelegram("✅ System update on node ${escapeMarkdown(NODE)} has completed successfully\\.")
+                    }
                     failure {
-                        script {
-                            withCredentials([
-                                string(credentialsId: 'telegram-bot-access-token', variable: 'TELEGRAM_BOT_TOKEN'),
-                                string(credentialsId: 'telegram-bot-access-chatid', variable: 'TELEGRAM_CHAT_ID')
-                            ]) {
-                                sendToTelegram("❌ \\*ERROR:\\* System update on node \\${NODE}\\ has failed\\! Check logs: ${env.BUILD_URL}")
-                            }
-                        }
+                        sendToTelegram("❌ \\*ERROR:\\* System update on node ${escapeMarkdown(NODE)} has failed\\! Check logs: ${escapeMarkdown(env.BUILD_URL)}")
+                    }
+                    // Runs last, also when the update failed
+                    cleanup {
+                        cleanWs()
                     }
                 }
             }
         }
     }
+}
+
+// Escape the characters that are reserved in Telegram MarkdownV2 text
+def escapeMarkdown(text) {
+    return text.toString().replaceAll('([\\\\_*\\[\\]()~`>#+\\-=|{}.!])', '\\\\$1')
 }
 
 // Function for sending messages to Telegram
@@ -108,23 +87,32 @@ def sendToTelegram(message) {
         // Use a temporary file to avoid issues with special characters and command injection
         def messageFile = "telegram_message_${System.currentTimeMillis()}.txt"
         writeFile file: messageFile, text: message
-        
-        // Use curl to send message through Telegram API with the file content
-        def response = sh(script: """
-            curl -s -S -X POST https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage \
-                -d chat_id=${TELEGRAM_CHAT_ID} \
-                -d text="\$(cat ${messageFile})" \
-                -d parse_mode=MarkdownV2
-        """, returnStdout: true).trim()
-        
-        // Clean up the temporary file
-        sh "rm -f ${messageFile}"
-        
-        if (response.contains("bots can't send messages to bots")) {
+
+        def response = ''
+        withCredentials([
+            string(credentialsId: 'telegram-bot-access-token', variable: 'TELEGRAM_BOT_TOKEN'),
+            string(credentialsId: 'telegram-bot-access-chatid', variable: 'TELEGRAM_CHAT_ID')
+        ]) {
+            withEnv(["MESSAGE_FILE=${messageFile}"]) {
+                // Single quotes on purpose: the shell expands the secrets, they are not
+                // interpolated into the script by Groovy. curl URL-encodes the message.
+                response = sh(script: '''
+                    trap 'rm -f "${MESSAGE_FILE}"' EXIT
+                    curl -s -S -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \\
+                        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \\
+                        --data-urlencode "text@${MESSAGE_FILE}" \\
+                        --data-urlencode "parse_mode=MarkdownV2"
+                ''', returnStdout: true).trim()
+            }
+        }
+
+        if (response.contains('"ok":true')) {
+            echo "Telegram message sent."
+        } else if (response.contains("bots can't send messages to bots")) {
             echo "ERROR: The TELEGRAM_CHAT_ID appears to be another bot. Please use a user or group chat ID instead."
             echo "Telegram message was not delivered."
         } else {
-            echo "Telegram message sent: ${response}"
+            echo "Telegram message was not delivered: ${response}"
         }
     } catch (Exception e) {
         echo "Error sending Telegram message: ${e.message}"
