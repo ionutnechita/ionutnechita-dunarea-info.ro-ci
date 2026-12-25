@@ -1,6 +1,12 @@
 pipeline {
     agent none
-    
+
+    options {
+        // A node that is offline would otherwise keep the build waiting forever
+        timeout(time: 15, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
     stages {
         stage('Run on All Nodes') {
             matrix {
@@ -19,22 +25,19 @@ pipeline {
                             checkout scm
                         }
                     }
-                    
+
                     stage('Ping Test') {
                         steps {
-                            script {
-                                echo "Node Execution: ${env.NODE_NAME}"
-                                
-                                sh 'ping -c 4 google.ro'
-                                
-                            }
+                            echo "Node Execution: ${env.NODE_NAME}"
+
+                            sh 'ping -c 4 google.ro'
                         }
                     }
-
-                    stage('Cleanup After') {
-                        steps {
-                            cleanWs()
-                        }
+                }
+                post {
+                    // Runs last, also when the ping failed
+                    cleanup {
+                        cleanWs()
                     }
                 }
             }
