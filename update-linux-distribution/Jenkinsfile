@@ -96,9 +96,13 @@ def sendToTelegram(message) {
             withEnv(["MESSAGE_FILE=${messageFile}"]) {
                 // Single quotes on purpose: the shell expands the secrets, they are not
                 // interpolated into the script by Groovy. curl URL-encodes the message.
+                // The time limits keep a stalled connection from holding the build until
+                // the pipeline timeout. No --retry: a request that times out after
+                // Telegram accepted it would be sent, and delivered, a second time.
                 response = sh(script: '''
                     trap 'rm -f "${MESSAGE_FILE}"' EXIT
                     curl -s -S -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \\
+                        --connect-timeout 10 --max-time 30 \\
                         --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \\
                         --data-urlencode "text@${MESSAGE_FILE}" \\
                         --data-urlencode "parse_mode=MarkdownV2"

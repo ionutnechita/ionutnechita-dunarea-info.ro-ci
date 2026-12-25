@@ -34,7 +34,8 @@ node it:
    when dnf exits with an error, and marks that cell as failed,
 4. cleans the workspace.
 
-A Telegram problem is logged but never fails the build. The build is
+A Telegram problem is logged but never fails the build. A message that
+cannot be sent within 30 seconds is given up, not retried. The build is
 aborted after 2 hours and does not run concurrently with itself.
 
 The trigger `H */11 * * *` starts a build at a fixed minute of the hours 0,
